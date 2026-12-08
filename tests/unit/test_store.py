@@ -74,3 +74,21 @@ def test_read_rows_out_of_range(tmp_path) -> None:
     path = write_safetensors(tmp_path / "t.safetensors", {"table": np.zeros((2, 3), dtype=np.float32)})
     with pytest.raises(MissingTensorError):
         SafeTensorFile(path).read_rows("table", [2])
+
+
+def test_read_rows_fp16_chunked_matches_read_rows(tmp_path) -> None:
+    table = np.array([[1.5, -2.25], [3.0, 0.5], [-1.0, 7.0], [0.25, -4.5]], dtype=np.float32)
+    raw = (table.view(np.uint32) >> 16).astype("<u2").tobytes()
+    header = {"w": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [0, len(raw)]}}
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path = tmp_path / "bf16.safetensors"
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + raw)
+    handle = SafeTensorFile(path)
+    try:
+        rows = [3, 0, 2, 1, 3]
+        got = handle.read_rows_fp16("w", rows, chunk=2)
+        want = handle.read_rows("w", rows).astype(np.float16)
+        assert got.dtype == np.float16
+        assert np.array_equal(got, want)
+    finally:
+        handle.close()

@@ -220,18 +220,51 @@ class SafeTensorFile:
         base = self._data_start + start
         numpy_dtype = _NP_DTYPES.get(dtype)
         if numpy_dtype is not None:
-            out = np.empty((indices.size, columns), dtype=numpy_dtype)
-            for position, row in enumerate(indices):
-                begin = base + int(row) * row_bytes
-                out[position] = np.frombuffer(self._mmap[begin:begin + row_bytes], dtype=numpy_dtype)
+            view = np.ndarray((count, columns), dtype=numpy_dtype, buffer=self._mmap, offset=base)
+            return np.array(view[indices], dtype=numpy_dtype, copy=True)
+        if dtype == "BF16":
+            view = np.ndarray((count, columns), dtype="<u2", buffer=self._mmap, offset=base)
+            codes = view[indices]
+            return (codes.astype(np.uint32) << 16).view(np.float32)
+        raise MissingTensorError("不支持的 safetensors dtype", path=str(self.path), tensor=name, dtype=dtype)
+
+    def read_rows_fp16(self, name: str, rows: Sequence[int], *, chunk: int = 1024) -> np.ndarray:
+        """按行读取二维张量并直接落成 float16，分块转换避免长序列物化整张 FP32 临时矩阵。"""
+        try:
+            meta = self._header[name]
+        except KeyError:
+            raise MissingTensorError("权重缺少张量", tensor=name, path=str(self.path)) from None
+        dtype = str(meta.get("dtype"))
+        start = int(meta.get("data_offsets", (0, 0))[0])
+        shape = tuple(int(value) for value in meta.get("shape", ()))
+        if len(shape) != 2:
+            raise MissingTensorError("按行读取只支持二维张量", tensor=name, shape=list(shape))
+        item_bytes = _ITEM_BYTES.get(dtype)
+        if item_bytes is None:
+            raise MissingTensorError("不支持的 safetensors dtype", path=str(self.path), tensor=name, dtype=dtype)
+        count, columns = shape
+        indices = np.asarray(rows, dtype=np.int64).reshape(-1)
+        if indices.size and (int(indices.min()) < 0 or int(indices.max()) >= count):
+            raise MissingTensorError("行号越界", tensor=name, rows=int(indices.max()), shape=list(shape))
+        base = self._data_start + start
+        if dtype == "F16":
+            view = np.ndarray((count, columns), dtype=np.float16, buffer=self._mmap, offset=base)
+            return np.array(view[indices], dtype=np.float16, copy=True)
+        out = np.empty((indices.size, columns), dtype=np.float16)
+        step = max(1, int(chunk))
+        if dtype == "BF16":
+            view = np.ndarray((count, columns), dtype="<u2", buffer=self._mmap, offset=base)
+            for pos in range(0, indices.size, step):
+                codes = view[indices[pos : pos + step]]
+                out[pos : pos + step] = (codes.astype(np.uint32) << 16).view(np.float32).astype(np.float16)
             return out
-        # BF16 这类 numpy 没有对应 dtype 的格式逐行解码再拼（prompt 行数不多，够用）。
-        parts = [
-            _decode(self._mmap[base + int(row) * row_bytes:base + int(row) * row_bytes + row_bytes],
-                    dtype, (1, columns), self.path, name)
-            for row in indices
-        ]
-        return np.concatenate(parts, axis=0)
+        numpy_dtype = _NP_DTYPES.get(dtype)
+        if numpy_dtype is None:
+            raise MissingTensorError("不支持的 safetensors dtype", path=str(self.path), tensor=name, dtype=dtype)
+        view = np.ndarray((count, columns), dtype=numpy_dtype, buffer=self._mmap, offset=base)
+        for pos in range(0, indices.size, step):
+            out[pos : pos + step] = view[indices[pos : pos + step]].astype(np.float16)
+        return out
 
     def close(self) -> None:
         self._mmap.close()
@@ -293,6 +326,9 @@ class ShardedTensorStore:
 
     def read_rows(self, name: str, rows: Sequence[int]) -> np.ndarray:
         return self._shard(name).read_rows(name, rows)
+
+    def read_rows_fp16(self, name: str, rows: Sequence[int], *, chunk: int = 1024) -> np.ndarray:
+        return self._shard(name).read_rows_fp16(name, rows, chunk=chunk)
 
     def fingerprint(self) -> dict:
         """这份权重容器的身份：索引连同它点到的每个分片（坏一个就换一份权重）。"""

@@ -174,6 +174,12 @@ class RowInt8Store:
                 return handle.read_rows(name, rows)
         raise MissingTensorError("row-int8 分片里找不到张量", tensor=name, dir=str(self.dir))
 
+    def read_rows_fp16(self, name: str, rows: Sequence[int], *, chunk: int = 1024) -> np.ndarray:
+        for handle in self._files:
+            if name in handle.names():
+                return handle.read_rows_fp16(name, rows, chunk=chunk)
+        raise MissingTensorError("row-int8 分片里找不到张量", tensor=name, dir=str(self.dir))
+
     def names(self) -> frozenset[str]:
         return self.manifest.names()
 
