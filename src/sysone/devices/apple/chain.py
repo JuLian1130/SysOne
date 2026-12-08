@@ -40,7 +40,7 @@ from .compile import (
 )
 from .geometry import Geometry
 from .metal import MetalRuntime
-from .pipeline import MudePipeline, pool_slots
+from .pipeline import MudePipeline, allocate_pool, layer_slots
 from .residency import Residency, targets_for
 from .schedule import blocks
 
@@ -401,9 +401,7 @@ class SplitChain:
         # `close()` 里必须在卸载 program **之后**才 `free()`：每次 `attach` 都给面加了引用。
         pool: list[SurfaceSet] | None = None
         if metal:
-            pool = [SurfaceSet(runtime, hidden=hidden, core_out=geometry.core_out,
-                               cout=max(geometry.cout_full, geometry.cout_gdn), s=s)
-                    for _ in range(pool_slots(roles))]
+            pool = allocate_pool(runtime, geometry, roles, s=s)
         try:
             # 读出表在 store 打开之后取：`embed_rows` 要按 token id 切绑定 embedding 的行，
             # 那张表在分片里（SingVL 没有独立的 `readout.safetensors`）。
@@ -437,7 +435,8 @@ class SplitChain:
                                  name=f"{weights.descriptor.family}{chain_id}_layer_{index}",
                                  hidden=hidden, core_out=geometry.core_out,
                                  cout=cout, ffn=ffn, s=s, pool=pool,
-                                 split_rows=split)
+                                 split_rows=split,
+                                 slots=layer_slots(roles, role) if pool else None)
                 layers.append(layer)
                 if standby is not None and index not in standby:
                     # 装载只为 aned 的 lowering 与身份哈希（下一次是 `load_fast`），装完就还回去：
@@ -633,12 +632,16 @@ class SplitChain:
             if trace is not None:
                 raise ValueError("Metal 流水线不提供逐层 trace；用 metal=False 的 numpy 链")
             self._prepare_rope(mm, length)
-            self._pipeline.run(self._lazy_embeddings(ids, mm), length=length,
-                               prefix=prefix, causal=causal)
-            # 与 numpy 那条路同形：`[length, hidden]`（末位就是读出要的那一行）。以前这条
-            # 分支只返回末位的一维向量，与自己的 docstring 不符 —— 逐位置对拍与
-            # `PooledRunner` 的形状自检都会撞上。
-            return rms_norm(self._pipeline.hidden_rows(length), self._final_norm)
+            try:
+                self._pipeline.run(self._lazy_embeddings(ids, mm), length=length,
+                                   prefix=prefix, causal=causal)
+                # 与 numpy 那条路同形：`[length, hidden]`（末位就是读出要的那一行）。以前这条
+                # 分支只返回末位的一维向量，与自己的 docstring 不符 —— 逐位置对拍与
+                # `PooledRunner` 的形状自检都会撞上。
+                rows = self._pipeline.hidden_rows(length)
+            finally:
+                self._pipeline.trim()
+            return rms_norm(rows, self._final_norm)
         x = _place(self._embeddings(ids, mm), self._geometry.hid, self._width)
         if trace is not None:
             trace.append(x[:, length - 1].copy())
@@ -667,10 +670,14 @@ class SplitChain:
         ids, length = self._ids_and_length(tokens, prefix)
         if self._pipeline is not None:
             self._prepare_rope(mm, length)
-            self._pipeline.run(self._lazy_embeddings(ids, mm), length=length,
-                               prefix=prefix, causal=causal,
-                               last_row_only=last_row_only)
-            return rms_norm(self._pipeline.last_hidden(length)[None, :], self._final_norm)[0]
+            try:
+                self._pipeline.run(self._lazy_embeddings(ids, mm), length=length,
+                                   prefix=prefix, causal=causal,
+                                   last_row_only=last_row_only)
+                row = self._pipeline.last_hidden(length)
+            finally:
+                self._pipeline.trim()
+            return rms_norm(row[None, :], self._final_norm)[0]
         # numpy 那条路不是热点：整段本来就是一小块 host 内存，直接复用 `hidden()`。
         return self.hidden(tokens, prefix=prefix, causal=causal, mm=mm)[-1]
 
@@ -712,14 +719,22 @@ class SplitChain:
             if causal and mm is None and pos + 1 < length:
                 cut = pos + 1
                 self._prepare_rope(None, cut)
-                self._pipeline.run(self._lazy_embeddings(ids[:cut], None), length=cut,
-                                   prefix=min(prefix, cut), causal=True, last_row_only=True)
-                row = rms_norm(self._pipeline.last_hidden(cut)[None, :], self._final_norm)[0]
+                try:
+                    self._pipeline.run(self._lazy_embeddings(ids[:cut], None), length=cut,
+                                       prefix=min(prefix, cut), causal=True, last_row_only=True)
+                    raw = self._pipeline.last_hidden(cut)
+                finally:
+                    self._pipeline.trim()
+                row = rms_norm(raw[None, :], self._final_norm)[0]
                 return readout @ row
             self._prepare_rope(mm, length)
-            self._pipeline.run(self._lazy_embeddings(ids, mm), length=length, prefix=prefix,
-                               causal=causal, last_row_only=False, readout_col=pos)
-            row = rms_norm(self._pipeline.hidden_row(pos)[None, :], self._final_norm)[0]
+            try:
+                self._pipeline.run(self._lazy_embeddings(ids, mm), length=length, prefix=prefix,
+                                   causal=causal, last_row_only=False, readout_col=pos)
+                raw = self._pipeline.hidden_row(pos)
+            finally:
+                self._pipeline.trim()
+            row = rms_norm(raw[None, :], self._final_norm)[0]
             return readout @ row
         return readout @ self.hidden(tokens, prefix=prefix, causal=causal, mm=mm)[int(position)]
 

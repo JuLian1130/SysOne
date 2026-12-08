@@ -79,6 +79,8 @@ class Surface:
         return view if shape is None else view.reshape(shape)
 
     def free(self) -> None:
+        if not self.handle:
+            return
         self._runtime.lib.e8_surface_free(self.handle)
         self.handle = 0
 

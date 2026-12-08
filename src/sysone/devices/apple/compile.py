@@ -480,7 +480,15 @@ class SurfaceSet:
     """
 
     def __init__(
-        self, runtime: AneRuntime, *, hidden: int, core_out: int, cout: int, s: int
+        self,
+        runtime: AneRuntime,
+        *,
+        hidden: int,
+        core_out: int,
+        cout: int,
+        s: int,
+        proj_out: Surface | None = None,
+        own_proj_out: bool = True,
     ) -> None:
         self.hidden = int(hidden)
         self.core_out = int(core_out)
@@ -490,20 +498,33 @@ class SurfaceSet:
         # 喂 ffn，同一块内存先后覆写 —— 所以行数取两者较大。2B 上两者都是 4096；
         # 4B 是 `4096 + 2560 = 6656` 对 `5120`，按旧的 `2*hidden` 会少 1536 行。
         self.out_in_rows = max(self.core_out + self.hidden, 2 * self.hidden)
+        self._owned: list[Surface] = []
         self.surfaces: dict[str, Surface] = {}
-        for key, items in (
-            ("proj_in", self.hidden), ("proj_out", self.cout),
-            ("out_in", self.out_in_rows), ("out_out", self.hidden),
-        ):
-            try:
-                self.surfaces[key] = runtime.surface(items * self.s * 2)
-            except NotReadyError:
-                self.free()
-                raise
+        try:
+            # `proj_in` 与 `out_out` 均为 `hidden × s` fp16 且单链内生命周期严格互斥：
+            # `proj` 读完 `proj_in`（在 `core` / `gather_*` 回收）后 `out`/`ffn` 才写 `out_out`，
+            # 下一片 `norm` 写 `proj_in` 与上一片 `tail` 读 `out_out` 同在 `LANE_SMALL` FIFO 有序。
+            io_hid = runtime.surface(self.hidden * self.s * 2)
+            self._owned.append(io_hid)
+            out_in = runtime.surface(self.out_in_rows * self.s * 2)
+            self._owned.append(out_in)
+            if proj_out is None:
+                proj_out = runtime.surface(self.cout * self.s * 2)
+                self._owned.append(proj_out)
+            elif own_proj_out:
+                self._owned.append(proj_out)
+            self.surfaces["proj_in"] = io_hid
+            self.surfaces["out_out"] = io_hid
+            self.surfaces["out_in"] = out_in
+            self.surfaces["proj_out"] = proj_out
+        except BaseException:
+            self.free()
+            raise
 
     def free(self) -> None:
-        for surface in self.surfaces.values():
+        for surface in self._owned:
             surface.free()
+        self._owned.clear()
         self.surfaces.clear()
 
 
@@ -585,6 +606,7 @@ class AneLayer:
         s: int,
         pool: Sequence[SurfaceSet] | None = None,
         split_rows: tuple[int, int] | None = None,
+        slots: Sequence[int] | None = None,
     ) -> None:
         self._runtime = runtime
         self.name = name
@@ -604,6 +626,7 @@ class AneLayer:
         self._inflight = 0
         self._owned: SurfaceSet | None = None
         self._sets: list[SurfaceSet] = []
+        self._attach_slots: tuple[int, ...] = ()
         self._surfaces: dict[str, Surface] = {}
         try:
             files.load(runtime, name)
@@ -615,8 +638,18 @@ class AneLayer:
             if len(self._sets) > MAX_SLOTS:
                 raise ConfigError("表面池超过 ANE 的槽位数", sets=len(self._sets),
                                   max_slots=MAX_SLOTS)
-            self._surfaces = self._sets[0].surfaces
-            for slot, st in enumerate(self._sets):
+            if slots is None or self._owned is not None:
+                self._attach_slots = tuple(range(len(self._sets)))
+            else:
+                self._attach_slots = tuple(int(slot) for slot in slots)
+                if not self._attach_slots or any(
+                    not 0 <= slot < len(self._sets) for slot in self._attach_slots
+                ):
+                    raise ConfigError("绑定的槽位越界", slots=list(self._attach_slots),
+                                      sets=len(self._sets))
+            self._surfaces = self._sets[self._attach_slots[0]].surfaces
+            for slot in self._attach_slots:
+                st = self._sets[slot]
                 for proc in self._proc_index:
                     pair = SET_KEYS[proc]
                     runtime.attach_slot(name, self._proc_index[proc], slot,
@@ -734,10 +767,11 @@ class AneLayer:
 
         不能复用 `__init__`：它还会重建 `SurfaceSet`（`pool` 给定时是借的，重建会让池的
         面被第二份程序引用）。`e8_unload` 会 CFRelease 掉每次 `attach` 给面加的引用、
-        也扔掉那条 program 上的绑定，所以这里必须按 `_sets` 重绑一遍。
+        也扔掉那条 program 上的绑定，所以这里必须按 `_attach_slots` 重绑一遍。
         """
         self._files.load(self._runtime, self.name)
-        for slot, surface_set in enumerate(self._sets):
+        for slot in self._attach_slots:
+            surface_set = self._sets[slot]
             for proc in self._proc_index:
                 pair = SET_KEYS[proc]
                 self._runtime.attach_slot(self.name, self._proc_index[proc], slot,
@@ -753,3 +787,4 @@ class AneLayer:
         # 就地清空会把它们的面一起搬走。
         self._surfaces = {}
         self._sets = []
+        self._attach_slots = ()

@@ -26,6 +26,7 @@ from .geometry import Geometry, mude_geometry
 from .longpass import LongPass
 from .metal import LANE_LONG, LANE_SMALL, MetalBuffer, MetalRuntime
 from .residency import Residency
+from .runtime import AneRuntime, Surface
 from .schedule import (
     NCH,
     Chain,
@@ -53,6 +54,108 @@ def pool_slots(roles: Sequence[AttentionRole]) -> int:
     是严格串行的（一层一列做完才递下一层），所以一套面够用；步骤图驱动按层交错，就必须分套。
     """
     return CHAINS * max(len(group) for group in blocks(roles))
+
+
+def has_dedicated_full_slots(roles: Sequence[AttentionRole]) -> bool:
+    """槽 `0..CHAINS-1` 能否专供全注意力层、其余槽专供线性层。
+
+    条件：模型同时含全注意力与线性层，且所有不含全注意力层的块都严格短于最大块长
+    （Qwen3.5 2B/4B 全系列第 0 块均为 3 层线性、其余含全注意力的块为 4 层）。满足时
+    第 0 块在 `_run_block` 中偏移 1 个层位落入线性专用槽，于是全注意力槽的 `proj_out`
+    只需 `qg_rows`、且全注意力与线性槽天然隔离、零跨队列 Metal hazard。
+    """
+    groups = blocks(roles)
+    if not groups:
+        return False
+    has_full = any(role is AttentionRole.FULL for role in roles)
+    has_linear = any(role is not AttentionRole.FULL for role in roles)
+    if not (has_full and has_linear):
+        return False
+    max_len = max(len(group) for group in groups)
+    return all(
+        len(group) < max_len
+        for group in groups
+        if roles[group[0]] is not AttentionRole.FULL
+    )
+
+
+def layer_slots(roles: Sequence[AttentionRole], role: AttentionRole) -> tuple[int, ...]:
+    """该角色层实际会使用的表面池槽位号，供 `AneLayer` 跳过用不到的槽位绑定。"""
+    n_slots = pool_slots(roles)
+    if not has_dedicated_full_slots(roles):
+        return tuple(range(n_slots))
+    if role is AttentionRole.FULL:
+        return tuple(range(CHAINS))
+    return tuple(range(CHAINS, n_slots))
+
+
+def allocate_pool(
+    runtime: AneRuntime,
+    geometry: Geometry,
+    roles: Sequence[AttentionRole],
+    *,
+    s: int,
+) -> list[SurfaceSet]:
+    """按块角色布局分配压缩表面池：
+
+    - 每套 `SurfaceSet` 内 `proj_in` 与 `out_out` 别名共用同一张 `hidden × s` 面；
+    - 具备全注意力专用槽时：前 `CHAINS` 槽的 `proj_out` 只按 `qg_rows` 分配（各槽独立，
+      避免 `LANE_LONG` 上 `gather_q` 争用）；线性槽在层位数 ≥ 3 时按 `(pos + par) % n`
+      交错共享 `n` 张 `cout_gdn` 面（同层双链与相邻层同奇偶均错开，零等待增量）。
+    - 共享的 `proj_out` 由首次引用它的 `SurfaceSet` 持有释放权，调用方照旧逐套 `free()` 即可。
+    """
+    n_slots = pool_slots(roles)
+    if not has_dedicated_full_slots(roles):
+        cout = max(geometry.cout_full, geometry.cout_gdn)
+        sets: list[SurfaceSet] = []
+        try:
+            for _ in range(n_slots):
+                sets.append(SurfaceSet(
+                    runtime, hidden=geometry.hid, core_out=geometry.core_out, cout=cout, s=s,
+                ))
+        except BaseException:
+            for st in sets:
+                st.free()
+            raise
+        return sets
+
+    gdn_positions = (n_slots - CHAINS) // CHAINS
+    share_gdn = gdn_positions >= 3
+    gdn_shared: list[Surface] = []
+    claimed: set[int] = set()
+    sets = []
+    try:
+        if share_gdn:
+            gdn_shared = [runtime.surface(geometry.cout_gdn * s * 2) for _ in range(gdn_positions)]
+        for slot in range(n_slots):
+            if slot < CHAINS:
+                sets.append(SurfaceSet(
+                    runtime, hidden=geometry.hid, core_out=geometry.core_out,
+                    cout=geometry.qg_rows, s=s,
+                ))
+            elif share_gdn:
+                pos = (slot - CHAINS) // CHAINS
+                par = (slot - CHAINS) % CHAINS
+                idx = (pos + par) % gdn_positions
+                surf = gdn_shared[idx]
+                own = idx not in claimed
+                claimed.add(idx)
+                sets.append(SurfaceSet(
+                    runtime, hidden=geometry.hid, core_out=geometry.core_out,
+                    cout=geometry.cout_gdn, s=s, proj_out=surf, own_proj_out=own,
+                ))
+            else:
+                sets.append(SurfaceSet(
+                    runtime, hidden=geometry.hid, core_out=geometry.core_out,
+                    cout=geometry.cout_gdn, s=s,
+                ))
+    except BaseException:
+        for st in sets:
+            st.free()
+        for surf in gdn_shared:
+            surf.free()
+        raise
+    return sets
 
 
 @dataclass
@@ -155,16 +258,24 @@ class MudePipeline:
         if len(pool) < need:
             raise ConfigError("表面池不够：一条 (层, 瓦片奇偶) 链要独占一套",
                               sets=len(pool), needed=need)
-        # 四张面在池里只 wrap 一次（见 `LayerBuffers`）。包出来的句柄归流水线。
+        # 四张面在池里只 wrap 一次（见 `LayerBuffers`）。别名或跨槽共享的同一张 IOSurface
+        # 复用同一个 `MetalBuffer`，避免 `close()` 重复解绑。包出来的句柄归流水线。
         self._wrapped: list[dict[str, MetalBuffer]] = []
         self.buffers: list[LayerBuffers] = []
         # 常驻窗口：`None` 表示 20 层全装（今天的行为）。块边界由 `run` 驱动它换窗。
         self._residency = residency
+        self._dedicated_full = has_dedicated_full_slots(roles)
         try:
-            self._wrapped = [
-                {key: runtime.wrap(surface) for key, surface in st.surfaces.items()}
-                for st in pool
-            ]
+            wrap_cache: dict[int, MetalBuffer] = {}
+            for st in pool:
+                row: dict[str, MetalBuffer] = {}
+                for key, surface in st.surfaces.items():
+                    buf = wrap_cache.get(surface.handle)
+                    if buf is None:
+                        buf = runtime.wrap(surface)
+                        wrap_cache[surface.handle] = buf
+                    row[key] = buf
+                self._wrapped.append(row)
             for index, layer in enumerate(layers):
                 entry = LayerBuffers(ane=layer, role=roles[index],
                                      surfaces=self._wrapped, weights={})
@@ -222,7 +333,8 @@ class MudePipeline:
     def _alloc_shared(self) -> None:
         rt, hidden, width, bucket = self._runtime, self._hidden, self._width, self._bucket
         geom = self._geometry
-        self._cap = min(width, max(bucket, 4096))
+        self._base_cap = min(width, max(bucket, 4096))
+        self._cap = self._base_cap
         # 隐藏态只有一张：逐段"读出本段、写回本段"，所以同一张 `[hidden, cap]` 当输入又当输出。
         # 段内所有读（`norm_to`、残差搬运）都在写（`out_out` 回填）之前完成，段与段的列不重叠，
         # 所以就地是安全的；这也是旧引擎 `e8_a1m.py` 的 `w_h` 的做法（它连乒乓缓冲都没有）。
@@ -293,6 +405,21 @@ class MudePipeline:
         self.kv = self._runtime.alloc(2 * self._geometry.kv_rows * cap)
         self._last = self.x
         self._cap = cap
+
+    def trim(self) -> None:
+        """把扩容过的 `x`/`kv` 画布缩回基准容量 `_base_cap`，避免单次长请求后长驻峰值。
+
+        调用方必须在读完 `last_hidden`/`hidden_rows`/`hidden_row` 之后再调它：收缩会重建 `x`。
+        """
+        if self._cap <= self._base_cap:
+            return
+        self._wait_all()
+        self.x.free()
+        self.kv.free()
+        self.x = self._runtime.alloc(2 * self._hidden * self._base_cap)
+        self.kv = self._runtime.alloc(2 * self._geometry.kv_rows * self._base_cap)
+        self._last = self.x
+        self._cap = self._base_cap
 
     def _chunks(self, length: int) -> Iterator[tuple[int, int]]:
         """把 `length` 切成不超过桶宽的段，返回 `(起始列, 列数)`。"""
@@ -457,6 +584,7 @@ class MudePipeline:
         finally:
             # 尾巴的隐藏态只服务这一次请求；题数/尾巴长度一变就换一块（不按见过的形状常驻）
             self._free_tail_hidden()
+            self.trim()
         if any(row is None for row in result):
             raise NotReadyError("共享前缀漏读了某题的读出", questions=len(tails))
         return [row for row in result if row is not None]
@@ -554,6 +682,7 @@ class MudePipeline:
                 self._residency.finish()
         finally:
             self._slot_snapshot = None
+            self.trim()
         if any(row is None for row in result):
             raise NotReadyError("共享前缀漏读了某题的读出", questions=len(tails))
         return [row for row in result if row is not None]
@@ -613,13 +742,16 @@ class MudePipeline:
             # 一条不成批：走普通那条路（与 `run` 逐位同一条代码），省得为 1 条造一个槽位布局。
             # 读末行时末层可以走 S3 的末行规则；要读别的列就按指定读出列裁剪末层。
             position = None if positions is None else positions[0]
-            if position is None:
+            try:
+                if position is None:
+                    self.run(rows[0], length=lengths[0], causal=causal,
+                             last_row_only=True)
+                    return [self.last_hidden(lengths[0])]
                 self.run(rows[0], length=lengths[0], causal=causal,
-                         last_row_only=True)
-                return [self.last_hidden(lengths[0])]
-            self.run(rows[0], length=lengths[0], causal=causal,
-                     last_row_only=False, readout_col=int(position))
-            return [self.hidden_row(int(position))]
+                         last_row_only=False, readout_col=int(position))
+                return [self.hidden_row(int(position))]
+            finally:
+                self.trim()
         # 打包：一条序列一个**槽**，槽宽取"最长序列向上取到 AT_BM"，一格里能塞几条就塞几条。
         # 这一步决定赚多少 —— ANE 的算力是按**瓦片**计的（program 的静态宽度就是桶宽），
         # 所以 4 条塞进 1 格只花 1 格的 ANE 时间；一条一格就和逐条跑一样贵。
@@ -651,18 +783,19 @@ class MudePipeline:
                     self._residency.end(index)
             if self._residency is not None:
                 self._residency.finish()
+            # `last_hidden(n)` 取的是第 `n-1` 列，所以这里传"末列 + 1"；指定位置则是槽起点 + 该列。
+            out: list[np.ndarray] = []
+            for index in range(len(rows)):
+                start = layout.starts[index]
+                position = None if positions is None else positions[index]
+                if position is None:
+                    out.append(self.last_hidden(start + lengths[index]))
+                else:
+                    out.append(self.hidden_row(start + int(position)))
+            return out
         finally:
             self._slot_fresh = False
-        # `last_hidden(n)` 取的是第 `n-1` 列，所以这里传"末列 + 1"；指定位置则是槽起点 + 该列。
-        out: list[np.ndarray] = []
-        for index in range(len(rows)):
-            start = layout.starts[index]
-            position = None if positions is None else positions[index]
-            if position is None:
-                out.append(self.last_hidden(start + lengths[index]))
-            else:
-                out.append(self.hidden_row(start + int(position)))
-        return out
+            self.trim()
 
     def _slot_table(self, tile: int) -> tuple[int, ...]:
         """这一瓦片里各槽位的可行行数（按片内相对槽位排，表长 = `per`）。"""
@@ -778,6 +911,9 @@ class MudePipeline:
         self._gathers: dict[int, int] = {}
         # 每层最后编码的那个 `core` 瓦片（两条奇偶链共用递归状态与卷积尾巴，只能按序）。
         self._core_enc: dict[int, int] = {}
+        # 每张 `proj_out` 面（按 MetalBuffer 句柄键）最近一次 GPU 读者的 `(lane, cb)`：
+        # 既覆盖同链上一片 `gather_q`/`core`，也覆盖跨链共享同一张 `proj_out` 时的写后防覆写。
+        self._surf_reader: dict[int, tuple[int, int]] = {}
 
     def _snapshot(self, block: Sequence[int]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
         """把本块各 GDN 层的前缀末状态抄到 host（尾巴相要按题回放）。"""
@@ -886,12 +1022,21 @@ class MudePipeline:
         lane, index = dep
         return index <= self._observed_done[lane]
 
+    def _proj_out_reader(self, chain: Chain) -> tuple[int, int] | None:
+        handle = self.buffers[chain.layer].surface("proj_out", chain.slot).handle
+        return self._surf_reader.get(handle)
+
     def _ane_deps_done(self, chain: Chain, step: Step) -> bool:
         work, tile = step.work, step.tile
-        if work in ("proj", "proj_kv", "proj_q"):
+        if work in ("proj", "proj_q"):
+            if not self._cb_done(chain, "norm", tile):
+                return False
+            dep = self._proj_out_reader(chain)
+            return dep is None or dep[1] <= self._observed_done[dep[0]]
+        if work == "proj_kv":
             return (
                 self._cb_done(chain, "norm", tile)
-                and self._cb_done(chain, work.replace("proj", "gather"), tile - self._nch)
+                and self._cb_done(chain, "gather_kv", tile - self._nch)
             )
         if work == "out":
             prev_work = (
@@ -905,8 +1050,12 @@ class MudePipeline:
     def _wait_key(self, chain: Chain, step: Step) -> tuple[int, int]:
         work, tile = step.work, step.tile
         deps: list[tuple[int, int]] = []
-        if work in ("proj", "proj_kv", "proj_q"):
-            for dwork, dtile in (("norm", tile), (work.replace("proj", "gather"), tile - self._nch)):
+        if work in ("proj", "proj_q"):
+            for dep in (chain.cbs.get(("norm", tile)), self._proj_out_reader(chain)):
+                if dep is not None and dep[1] > self._observed_done[dep[0]]:
+                    deps.append(dep)
+        elif work == "proj_kv":
+            for dwork, dtile in (("norm", tile), ("gather_kv", tile - self._nch)):
                 dep = chain.cbs.get((dwork, dtile))
                 if dep is not None and dep[1] > self._observed_done[dep[0]]:
                     deps.append(dep)
@@ -949,6 +1098,13 @@ class MudePipeline:
                 np.float32,
                 (self._geometry.l_v_heads, self._geometry.l_k_dim, self._geometry.l_v_dim),
             )[:] = 0
+        # 不含全注意力层的块（如第 0 块 `[0,1,2]`）在具备全注意力专用槽时偏移 1 个层位，
+        # 落入线性专用槽，保证全注意力与线性槽天然隔离。
+        pos_offset = (
+            1
+            if self._dedicated_full and block and self.buffers[block[0]].role is not AttentionRole.FULL
+            else 0
+        )
         chains: list[Chain] = []
         for position, index in enumerate(block):
             entry = self.buffers[index]
@@ -966,7 +1122,9 @@ class MudePipeline:
                     if entry.role is AttentionRole.FULL
                     else gdn_steps(ntiles, par, nch=self._nch)
                 )
-                slot = self._nch * position + par
+                # 池的槽位是按 `CHAINS` 步长分区的（前 `CHAINS` 槽专供全注意力层，其后专供线性层），
+                # 即便测试临时把 `self._nch` 切到 1，槽位步长仍须跟池分区一致。
+                slot = CHAINS * (position + pos_offset) + par
                 chains.append(Chain(layer=index, steps=steps, sets=(slot,), slot=slot, par=par))
         while True:
             progressed = False
@@ -1037,17 +1195,17 @@ class MudePipeline:
         work, tile = step.work, step.tile
         if work == "norm":
             self._step_norm(chain, entry, tile)
-        elif work in ("proj", "proj_kv", "proj_q"):
+        elif work in ("proj", "proj_q"):
             self._wait_for(chain, "norm", tile)
-            # 同一槽位的上一片 `gather` 还在读这张面（lane 0），而 ANE 的写不在任何一条 lane 上：
-            # 不显式等它，投影的写就会与那一片的读重叠 —— 首趟拷贝冷页慢，实测块 1（第一个
-            # 全注意力层）的输出与后续趟差 2.6e-1（票据 02）。GDN 层没有这个洞：读 `proj_out`
-            # 的 gdn 核在 `core` 那个 CB 里，与后来的 `norm2` 同一条 lane，等 `norm2` 等于等它。
-            # 拆投影之后三条投影各自盯自己那张面的上一片读（票据 06）：
-            #   `proj`    → `proj_out` ← `gather`
-            #   `proj_q`  → `proj_out` ← `gather_q`
-            #   `proj_kv` → `out_in`   ← `gather_kv`
-            self._wait_for(chain, work.replace("proj", "gather"), tile - self._nch)
+            # 任何使用同一张 `proj_out` 的上一片 GPU 读者（`gather_q` 或 `core`）可能仍在读，
+            # 而 ANE 写不在任何一条 Metal lane 上，覆写前必须精确等它结算。
+            reader = self._proj_out_reader(chain)
+            if reader is not None:
+                self._need(*reader)
+            entry.ane.issue_proc(work, slot=chain.slot)
+        elif work == "proj_kv":
+            self._wait_for(chain, "norm", tile)
+            self._wait_for(chain, "gather_kv", tile - self._nch)
             entry.ane.issue_proc(work, slot=chain.slot)
         elif work == "gather_kv":
             self._step_gather_kv(chain, entry, tile)
@@ -1165,6 +1323,7 @@ class MudePipeline:
                 geometry=self._geometry, lane=LANE_LONG,
             )
         self._commit(chain, LANE_LONG, "gather_q", tile)
+        self._surf_reader[surf.handle] = (LANE_LONG, self._committed[LANE_LONG])
 
     def _step_attn(self, chain: Chain, entry: LayerBuffers, tile: int) -> None:
         """`attn`：这一段 query 的注意力，**直写**进本槽位 `out_in` 的前 `core_out` 行
@@ -1230,6 +1389,10 @@ class MudePipeline:
                 T=self._bucket, out_stride=self._bucket, fast=True, geometry=self._geometry,
             )
         self._commit(chain, LANE_SMALL, "core", tile)
+        self._surf_reader[entry.surface("proj_out", chain.slot).handle] = (
+            LANE_SMALL,
+            self._committed[LANE_SMALL],
+        )
         self._core_enc[chain.layer] = tile
 
     def _step_norm2(self, chain: Chain, entry: LayerBuffers, tile: int) -> None:
@@ -1389,11 +1552,14 @@ class MudePipeline:
         for entry in self.buffers:
             entry.free()
         self.buffers.clear()
-        # 解绑池里的四张面：必须在它们的所有者 `SurfaceSet.free()` 之前（`e8m_wrap` 的缓存
-        # 按 IOSurface 指针键，地址会被下一次分配复用）。
+        # 解绑池里的面：必须在它们的所有者 `SurfaceSet.free()` 之前（`e8m_wrap` 的缓存
+        # 按 IOSurface 指针键，地址会被下一次分配复用）。别名/共享面按对象去重解绑一次。
+        seen_wrapped: set[int] = set()
         for wrapped in self._wrapped:
             for buffer in wrapped.values():
-                buffer.free()
+                if id(buffer) not in seen_wrapped:
+                    seen_wrapped.add(id(buffer))
+                    buffer.free()
             wrapped.clear()
         self._wrapped.clear()
         self._free_tail_hidden()
