@@ -231,7 +231,7 @@ class MudePipeline:
         self.x = rt.alloc(2 * hidden * self._cap)
         # 注意力输出**没有**单独的缓冲：那一片直接写进本槽位 `out_in` 的前 `core_out` 行
         # （旧引擎的 `ia = w_io_a[k]`），从 `core_out` 起的 x 半由残差搬运填上
-        # （`_step_out_in` / `_step_core`）。
+        # （`_step_norm` 的第二相残差搬运 / `_step_core`）。
         # **一份** qg / 一份 kv 就够：`blocks()` 在每个全注意力层之前切开、`run` 在块之间整段
         # 排空，所以同一时刻只有一个全注意力层碰这两张画布（16k 的活性账：同时"开着"的层恒为
         # 1）。两套是 27c6250 的"列波前"留下的 —— 那一版块间不排空，相邻两个全注意力层真的
@@ -1059,8 +1059,6 @@ class MudePipeline:
             self._step_core(chain, entry, tile)
         elif work == "out":
             self._wait_for(chain, "attn" if entry.role is AttentionRole.FULL else "core", tile)
-            if entry.role is AttentionRole.FULL:
-                self._step_out_in(chain, entry, tile)
             entry.ane.issue_proc("out", slot=chain.slot)
         elif work == "norm2":
             self._step_norm2(chain, entry, tile)
@@ -1085,14 +1083,39 @@ class MudePipeline:
         return self._readout_col - start
 
     def _step_norm(self, chain: Chain, entry: LayerBuffers, tile: int) -> None:
-        """`norm`：输入归一化写进 `proj_in`（ANE 投影那一段的入口）。"""
+        """`norm`：输入归一化写进 `proj_in`（ANE 投影那一段的入口）。
+
+        全注意力层第二相（下一步为 `proj_q`）同步把本瓦片残差 `x` 搬进 `out_in` 的 x 半区
+        （`[core_out, core_out + hidden)`），留在同一条 `LANE_SMALL` 命令缓冲内：
+        - `proj_q` 本就等待 `norm` 完成，因此 `out_in` 残差半区在 `attn` 编码前已落盘，
+          `out` 等完 `attn` 即可立即发射，彻底消掉原 `_step_out_in` 在 `LANE_SMALL` 队尾的同步阻塞；
+        - 必须留在 `LANE_SMALL` 而不是并进 `LANE_LONG`：Metal 默认 `MTLHazardTrackingModeTracked`
+          会因 `LANE_SMALL` 写 `self.x` 而把双队列串行化；
+        - 第二相首片瓦片前先等本链末片第一相 `gather_kv` 回收，确保 `out_in` 不再被第一相读取。
+        """
         start, n = self._chunks_list[tile]
+        nxt = chain.steps[chain.ptr + 1] if chain.ptr + 1 < len(chain.steps) else None
+        phase2_full = nxt is not None and nxt.work == "proj_q"
+        if phase2_full and chain.ptr > 0:
+            prev = chain.steps[chain.ptr - 1]
+            if prev.work == "gather_kv":
+                self._wait_for(chain, "gather_kv", prev.tile)
         kernels.norm_to(
             self._runtime, self.x, entry.weights["input_norm"],
             entry.surface("proj_in", chain.slot),
             stile=n, src_stride=self._cap, eps=EPS, s0=start,
             dst_stride=self._bucket, dst_s0=0,
         )
+        if phase2_full:
+            rel = self._pruned_rel(chain.layer, tile)
+            if rel is not None:
+                self._copy(self.x, entry.surface("out_in", chain.slot), nchan=self._hidden,
+                           dst_c0=self._core_out, n=1, s0=rel, src_s0=start + rel,
+                           src_stride=self._cap, dst_stride=self._bucket, lane=LANE_SMALL)
+            else:
+                self._copy(self.x, entry.surface("out_in", chain.slot), nchan=self._hidden,
+                           dst_c0=self._core_out, n=n, s0=0, src_s0=start,
+                           src_stride=self._cap, dst_stride=self._bucket, lane=LANE_SMALL)
         self._commit(chain, LANE_SMALL, "norm", tile)
 
     def _step_gather_kv(self, chain: Chain, entry: LayerBuffers, tile: int) -> None:
@@ -1160,27 +1183,6 @@ class MudePipeline:
             self._attention_tile(entry, chain.slot, (start, n), self.qg, self.kv,
                                  slot, tile=tile)
         self._commit(chain, LANE_LONG, "attn", tile)
-
-    def _step_out_in(self, chain: Chain, entry: LayerBuffers, tile: int) -> None:
-        """注意力层的 `out` 入口：只搬 **x 半**（这一层的输入残差，从 `core_out` 行起），
-        v 半是注意力直写进去的。
-
-        必须在注意力的命令缓冲结算之后才能**编码**（同一张面里读它刚写的东西不安全，
-        见 `schedule.py` 的头注释）；两半在互不相干的通道带上，所以这片搬运与注意力之间
-        没有真的数据依赖，等的只是缓冲边界。
-        """
-        start, n = self._chunks_list[tile]
-        rel = self._pruned_rel(chain.layer, tile)
-        if rel is not None:
-            self._copy(self.x, entry.surface("out_in", chain.slot), nchan=self._hidden,
-                       dst_c0=self._core_out, n=1, s0=rel, src_s0=start + rel,
-                       src_stride=self._cap, dst_stride=self._bucket)
-        else:
-            self._copy(self.x, entry.surface("out_in", chain.slot), nchan=self._hidden,
-                       dst_c0=self._core_out, n=n, s0=0, src_s0=start,
-                       src_stride=self._cap, dst_stride=self._bucket)
-        self._commit(chain, LANE_SMALL, "out_in", tile)
-        self._wait_for(chain, "out_in", tile)      # ANE 从面上读，必须已经结算
 
     def _step_core(self, chain: Chain, entry: LayerBuffers, tile: int) -> None:
         """`core`：GDN 的四段快核，加上这一瓦片的残差搬运（写进 `out_in` 的 x 半）。
