@@ -303,12 +303,16 @@ uint64_t e8m_alloc(uint64_t bytes) {    @autoreleasepool {
 }
 
 void *e8m_base(uint64_t h) {
-    id<MTLBuffer> b = g_bufs[@(h)];
-    return b ? b.contents : NULL;
+    @autoreleasepool {
+        id<MTLBuffer> b = g_bufs[@(h)];
+        return b ? b.contents : NULL;
+    }
 }
 uint64_t e8m_bytes(uint64_t h) {
-    id<MTLBuffer> b = g_bufs[@(h)];
-    return b ? (uint64_t)b.length : 0;
+    @autoreleasepool {
+        id<MTLBuffer> b = g_bufs[@(h)];
+        return b ? (uint64_t)b.length : 0;
+    }
 }
 void e8m_free(uint64_t h) {
     @autoreleasepool {
