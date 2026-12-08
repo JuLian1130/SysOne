@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import threading
 import time
 from collections.abc import Sequence
@@ -65,10 +66,8 @@ class Residency:
                   正确性的地方（旧引擎 S4 的原话）
         finish()  收尾两个线程，让一轮跑完**落在待命窗口上**（服务契约"回到前 W 层预装载"）
 
-    换窗那一刻当前窗口与正在到达的下一块窗口都在，所以块**排空后立刻换窗**时常驻峰值是
-    2W（旧引擎同）。这只是那种时序下的值，不是上界：长输入上块的计算比卸载线程过得慢，
-    窗口外的层会多滞留几层 —— 16k 实测 `peak_resident = 10`（`W = 4` 时 2.5W，票据 15
-    §26.6）。要按峰值留余量就按 2.5W 算。
+    换窗那一刻当前窗口与正在到达的下一块窗口都在，单后台工作队列按 `evict → load` 严格串行
+    执行装卸，因此运行期常驻层数上界锁死在 `2W`（`W = 4` 时 `peak_resident ≤ 8`）。
 
     `reload`/`unload` 都是**就地**改 program（`AneLayer` 的对象不变），因为流水线按对象持有
     `AneLayer`、dylib 按名字持有 sidecar —— 换掉列表元素会让后者静默指向旧对象。
@@ -96,10 +95,13 @@ class Residency:
                 raise ValueError(f"窗口 {target} 越出层表 0..{n - 1}")
         self._layers = layers
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._resident = set(range(n)) if resident is None else {int(i) for i in resident}
         self._busy: set[int] = set()
-        self._load_thread: threading.Thread | None = None
-        self._evict_thread: threading.Thread | None = None
+        self._queue: deque[tuple[str, tuple[int, ...]]] = deque()
+        self._active_keep: frozenset[int] | None = None
+        self._worker_alive = False
+        self._pending_load = False
         self._error: BaseException | None = None
         self.loads = 0
         self.unloads = 0
@@ -115,33 +117,40 @@ class Residency:
 
     def begin(self, k: int) -> int:
         """确保块 `k` 的窗口常驻，并开始预取下一块；返回这次要预取几层。"""
-        self._raise_stored()
-        self._ensure(self.targets[k])
-        with self._lock:
-            need = [i for i in self._next(k)
-                    if i not in self._resident and i not in self._busy]
-        if need:
-            self._load_thread = threading.Thread(
-                target=self._load_all, args=(need,), name="ane-prefetch", daemon=True,
-            )
-            self._load_thread.start()
-        return len(need)
+        target = self.targets[k]
+        with self._cond:
+            self._raise_stored()
+            safe = self._safe_resident_locked()
+            ready = all(i in safe for i in target)
+        if not ready:
+            self._wait_idle(record=False)
+            self._raise_stored()
+            self._ensure(target)
+        nxt = self._next(k)
+        with self._cond:
+            projected = self._projected_resident_locked()
+            need_tuple = tuple(i for i in nxt if i not in projected and i not in self._busy)
+            if need_tuple:
+                self._pending_load = True
+                self._enqueue_locked("load", need_tuple)
+        return len(need_tuple)
 
     def end(self, k: int) -> float:
-        """块 `k` 已排空：预取收尾，再把窗口外的层卸掉（卸载在线程上）。返回预取还欠的时间。"""
-        waited = self._join_load()
+        """块 `k` 已排空：预取收尾，再把窗口外的层放入后台队列卸载。返回预取还欠的时间。"""
+        keep = self._next(k)
+        had_load = self._pending_load
+        self._pending_load = False
+        waited = self._wait_idle(record=had_load)
         self._raise_stored()
-        self._join_evict()
-        self._evict_thread = threading.Thread(
-            target=self.evict_except, args=(self._next(k),), name="ane-evict", daemon=True,
-        )
-        self._evict_thread.start()
+        with self._cond:
+            self._enqueue_locked("evict", keep)
         return waited
 
     def finish(self) -> None:
-        """两个线程都收尾：一轮之后真正停在待命窗口上。"""
-        self._join_load()
-        self._join_evict()
+        """全部后台装卸收尾：真正停在待命窗口上。"""
+        had_load = self._pending_load
+        self._pending_load = False
+        self._wait_idle(record=had_load)
         self._raise_stored()
 
     # ---------------------------------------------------------------- 装卸
@@ -176,13 +185,6 @@ class Residency:
             self.load_ms += ms
             self.peak_resident = max(self.peak_resident, len(self._resident))
 
-    def _load_all(self, need: Sequence[int]) -> None:
-        try:
-            for index in need:
-                self._load(index)
-        except BaseException as exc:     # noqa: BLE001 - 线程里的异常不能静默
-            self._error = exc            # 下一次同步调用（begin/end/finish）把它重新抛出去
-
     def evict_except(self, keep: Sequence[int]) -> None:
         """把窗口外的层卸掉。卸载**在线程上**做：一次换窗 3-4 层、每层 ~4 ms 会吃掉块首的
         一段关键路径（旧引擎的 +1.5 % 全部来自这一步是内联的）。"""
@@ -198,23 +200,77 @@ class Residency:
                 self.unloads += 1
                 self.unload_ms += ms
 
-    # ---------------------------------------------------------------- 收尾 / 读数
+    def _safe_resident_locked(self) -> set[int]:
+        safe = set(self._resident)
+        if self._active_keep is not None:
+            safe &= self._active_keep
+        for op, items in self._queue:
+            if op == "evict":
+                safe &= set(items)
+        return safe
 
-    def _join_load(self) -> float:
-        thread, self._load_thread = self._load_thread, None
-        if thread is None:
-            return 0.0
+    def _projected_resident_locked(self) -> set[int]:
+        proj = set(self._resident)
+        if self._active_keep is not None:
+            proj &= self._active_keep
+        for op, items in self._queue:
+            if op == "evict":
+                proj &= set(items)
+            else:
+                proj.update(items)
+        return proj
+
+    def _enqueue_locked(self, kind: str, items: tuple[int, ...]) -> None:
+        self._queue.append((kind, items))
+        if not self._worker_alive:
+            self._worker_alive = True
+            threading.Thread(
+                target=self._run_worker, name="ane-window", daemon=True,
+            ).start()
+
+    def _run_worker(self) -> None:
+        while True:
+            with self._cond:
+                if not self._queue:
+                    self._active_keep = None
+                    self._worker_alive = False
+                    self._cond.notify_all()
+                    return
+                kind, items = self._queue.popleft()
+                self._active_keep = frozenset(items) if kind == "evict" else None
+            try:
+                if kind == "evict":
+                    self.evict_except(items)
+                else:
+                    for index in items:
+                        self._load(index)
+            except BaseException as exc:     # noqa: BLE001 - 线程里的异常不能静默
+                with self._cond:
+                    self._error = exc
+                    self._queue.clear()
+                    self._active_keep = None
+                    self._worker_alive = False
+                    self._cond.notify_all()
+                    return
+            else:
+                if kind == "evict":
+                    with self._cond:
+                        self._active_keep = None
+
+    def _wait_idle(self, *, record: bool) -> float:
         t0 = _pc()
-        thread.join()
-        waited = (_pc() - t0) * 1e3
-        self.waits.append(waited)
+        waited_any = False
+        with self._cond:
+            if self._worker_alive or self._queue:
+                waited_any = True
+                while self._worker_alive or self._queue:
+                    self._cond.wait()
+        waited = (_pc() - t0) * 1e3 if waited_any else 0.0
+        if record:
+            self.waits.append(waited)
         return waited
 
-    def _join_evict(self) -> None:
-        thread, self._evict_thread = self._evict_thread, None
-        if thread is None:
-            return
-        thread.join()
+    # ---------------------------------------------------------------- 收尾 / 读数
 
     def _raise_stored(self) -> None:
         if self._error is not None:

@@ -418,6 +418,72 @@ def test_q_prep_positions_come_from_pos0_not_the_column(
         buf.free()
 
 
+def test_fused_gather_prep_is_bit_exact_with_copy_plus_prep(
+    store: SafeTensorFile, runtime: MetalRuntime
+) -> None:
+    """`k_gather_q_prep` / `k_gather_k_prep` 与 `k_copy + k_q_prep / k_kv_prep` 逐位相同。"""
+    start, slot, width = 64, 32, 32
+    proj, _, _ = _inputs(store, S)
+    prefix = f"language_model.layers.{LAYER}.self_attn"
+    q_norm = store.read(f"{prefix}.q_norm.weight").astype(np.float32) + 1.0
+    k_norm = store.read(f"{prefix}.k_norm.weight").astype(np.float32) + 1.0
+    cos, sin = _rope_table(_theta(), S, kernels.ROTARY_DIM)
+
+    src_q = runtime.alloc(Q_ROWS * width * 2)
+    src_kv = runtime.alloc(KV_ROWS * width * 2)
+    src_q.array(np.float16, (Q_ROWS, width))[:] = proj[:Q_ROWS, start : start + width]
+    src_kv.array(np.float16, (KV_ROWS, width))[:] = proj[Q_ROWS:, start : start + width]
+
+    qg_ref = runtime.alloc(Q_ROWS * RING * 2)
+    qg_fus = runtime.alloc(Q_ROWS * RING * 2)
+    kv_ref = runtime.alloc(KV_ROWS * S * 2)
+    kv_fus = runtime.alloc(KV_ROWS * S * 2)
+    for buf in (qg_ref, qg_fus, kv_ref, kv_fus):
+        buf.array(np.uint8)[:] = 0
+
+    qn_buf = runtime.alloc(kernels.HEAD_DIM * 4)
+    kn_buf = runtime.alloc(kernels.HEAD_DIM * 4)
+    cos_buf = runtime.alloc(S * (kernels.ROTARY_DIM // 2) * 4)
+    sin_buf = runtime.alloc(S * (kernels.ROTARY_DIM // 2) * 4)
+    qn_buf.array(np.float32, (kernels.HEAD_DIM,))[:] = q_norm
+    kn_buf.array(np.float32, (kernels.HEAD_DIM,))[:] = k_norm
+    cos_buf.array(np.float32, (S, kernels.ROTARY_DIM // 2))[:] = cos
+    sin_buf.array(np.float32, (S, kernels.ROTARY_DIM // 2))[:] = sin
+
+    try:
+        kernels.copy_columns(runtime, src_q, qg_ref, nchan=Q_ROWS, src_c0=0, dst_c0=0,
+                             stile=width, s0=slot, src_stride=width, dst_stride=RING, lane=0)
+        kernels.q_prep(runtime, qg_ref, qn_buf, cos_buf, sin_buf,
+                       stile=width, s0=slot, src_stride=RING, eps=1e-6, pos0=start - slot, lane=0)
+        kernels.gather_q_prep(runtime, src_q, qn_buf, cos_buf, sin_buf, qg_fus,
+                              stile=width, s0=0, src_stride=width, dst_stride=RING,
+                              dst_s0=slot, eps=1e-6, pos0=start, lane=0)
+
+        kernels.copy_columns(runtime, src_kv, kv_ref, nchan=KV_ROWS, src_c0=0, dst_c0=0,
+                             stile=width, s0=start, src_stride=width, dst_stride=S, lane=0)
+        kernels.kv_prep(runtime, kv_ref, kn_buf, cos_buf, sin_buf,
+                        stile=width, s0=start, src_stride=S, eps=1e-6, lane=0)
+        kernels.copy_columns(runtime, src_kv, kv_fus, nchan=kernels.KV_PROJ,
+                             src_c0=kernels.KV_PROJ, dst_c0=kernels.KV_PROJ,
+                             stile=width, s0=start, src_stride=width, dst_stride=S, lane=0)
+        kernels.gather_k_prep(runtime, src_kv, kn_buf, cos_buf, sin_buf, kv_fus,
+                              stile=width, s0=0, src_stride=width, dst_stride=S,
+                              dst_s0=start, eps=1e-6, pos0=0, lane=0)
+        runtime.commit(0)
+        runtime.wait(0)
+        np.testing.assert_array_equal(
+            qg_fus.array(np.float16, (Q_ROWS, RING)),
+            qg_ref.array(np.float16, (Q_ROWS, RING)),
+        )
+        np.testing.assert_array_equal(
+            kv_fus.array(np.float16, (KV_ROWS, S)),
+            kv_ref.array(np.float16, (KV_ROWS, S)),
+        )
+    finally:
+        for buf in (src_q, src_kv, qg_ref, qg_fus, kv_ref, kv_fus, qn_buf, kn_buf, cos_buf, sin_buf):
+            buf.free()
+
+
 def test_attention_reads_q_from_the_ring_slot(
     store: SafeTensorFile, runtime: MetalRuntime
 ) -> None:

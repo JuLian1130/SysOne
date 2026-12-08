@@ -130,6 +130,60 @@ def _rope_positions(theta: float, positions: np.ndarray, rotary_dim: int,
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
+class _LazyEmbeddings:
+    """按桶惰性读取并落成 fp16 的输入嵌入描述符，避免长序列在调用栈上常驻整张 [L, H] fp32 矩阵。"""
+
+    __slots__ = ("_store", "_name", "_ids", "_mm", "shape")
+
+    def __init__(
+        self,
+        store: WeightStore,
+        name: str,
+        ids: np.ndarray,
+        hidden: int,
+        mm: object | None = None,
+    ) -> None:
+        length = int(ids.size)
+        if mm is not None:
+            mm_rows = np.asarray(mm.rows)
+            at = 0
+            for position, n in mm.spans:
+                if mm_rows[at : at + n].shape[0] != n:
+                    raise ValueError(f"span 要 {n} 行，只拿到 {mm_rows[at : at + n].shape[0]} 行")
+                if position < 0 or position + n > length:
+                    raise ValueError(
+                        f"span [{position}, {position + n}) 超出被嵌入的 {length} 行；"
+                        "跨瓦片边界的图不支持"
+                    )
+                at += n
+            if at != mm_rows.shape[0]:
+                raise ValueError(f"{mm_rows.shape[0] - at} 行没用上")
+        self._store = store
+        self._name = name
+        self._ids = ids
+        self._mm = mm
+        self.shape = (length, int(hidden))
+
+    def slice_fp16(self, start: int, end: int) -> np.ndarray:
+        chunk_ids = self._ids[start:end]
+        if self._mm is None and hasattr(self._store, "read_rows_fp16"):
+            return self._store.read_rows_fp16(self._name, chunk_ids, chunk=max(1, end - start))
+        block = np.asarray(self._store.read_rows(self._name, chunk_ids), np.float32)
+        if self._mm is not None:
+            at = 0
+            mm_rows = self._mm.rows
+            for position, n in self._mm.spans:
+                lo = max(start, int(position))
+                hi = min(end, int(position) + int(n))
+                if lo < hi:
+                    block[lo - start : hi - start] = np.asarray(
+                        mm_rows[at + (lo - int(position)) : at + (hi - int(position))],
+                        np.float32,
+                    )
+                at += int(n)
+        return block.astype(np.float16)
+
+
 class SplitChain:
     """分层链：`forward()` 给出前 `options` 个码的概率，`logits()` 给全部读出码的原始 logits。
 
@@ -504,6 +558,9 @@ class SplitChain:
             splice_rows(embedded, mm.spans, np.asarray(mm.rows, np.float32))
         return embedded
 
+    def _lazy_embeddings(self, ids: np.ndarray, mm: object | None = None) -> _LazyEmbeddings:
+        return _LazyEmbeddings(self._store, self._embed_name, ids, self._geometry.hid, mm)
+
     def logits(self, tokens: Sequence[int], *, trace: list[np.ndarray] | None = None,
                prefix: int = 0, causal: bool = False,
                debug: dict | None = None,
@@ -576,7 +633,7 @@ class SplitChain:
             if trace is not None:
                 raise ValueError("Metal 流水线不提供逐层 trace；用 metal=False 的 numpy 链")
             self._prepare_rope(mm, length)
-            self._pipeline.run(self._embeddings(ids, mm), length=length,
+            self._pipeline.run(self._lazy_embeddings(ids, mm), length=length,
                                prefix=prefix, causal=causal)
             # 与 numpy 那条路同形：`[length, hidden]`（末位就是读出要的那一行）。以前这条
             # 分支只返回末位的一维向量，与自己的 docstring 不符 —— 逐位置对拍与
@@ -610,7 +667,7 @@ class SplitChain:
         ids, length = self._ids_and_length(tokens, prefix)
         if self._pipeline is not None:
             self._prepare_rope(mm, length)
-            self._pipeline.run(self._embeddings(ids, mm), length=length,
+            self._pipeline.run(self._lazy_embeddings(ids, mm), length=length,
                                prefix=prefix, causal=causal,
                                last_row_only=last_row_only)
             return rms_norm(self._pipeline.last_hidden(length)[None, :], self._final_norm)[0]
@@ -651,10 +708,18 @@ class SplitChain:
         if not 0 <= int(position) < length:
             raise ValueError(f"读出位置 {position} 不在 [0, {length}) 里")
         if self._pipeline is not None:
+            pos = int(position)
+            if causal and mm is None and pos + 1 < length:
+                cut = pos + 1
+                self._prepare_rope(None, cut)
+                self._pipeline.run(self._lazy_embeddings(ids[:cut], None), length=cut,
+                                   prefix=min(prefix, cut), causal=True, last_row_only=True)
+                row = rms_norm(self._pipeline.last_hidden(cut)[None, :], self._final_norm)[0]
+                return readout @ row
             self._prepare_rope(mm, length)
-            self._pipeline.run(self._embeddings(ids, mm), length=length, prefix=prefix,
-                               causal=causal, last_row_only=False)
-            row = rms_norm(self._pipeline.hidden_row(int(position))[None, :], self._final_norm)[0]
+            self._pipeline.run(self._lazy_embeddings(ids, mm), length=length, prefix=prefix,
+                               causal=causal, last_row_only=False, readout_col=pos)
+            row = rms_norm(self._pipeline.hidden_row(pos)[None, :], self._final_norm)[0]
             return readout @ row
         return readout @ self.hidden(tokens, prefix=prefix, causal=causal, mm=mm)[int(position)]
 
@@ -713,7 +778,7 @@ class SplitChain:
         lengths = [int(np.asarray(seq).size) for seq in sequences]
         # RoPE 表按**最长**那条准备：`e8_fold` 之后每段各自从 0 起，所以前缀那段行数够用即可。
         self._prepare_rope(None, max(lengths))
-        rows = [self._embeddings(self._ids_and_length(seq, 0)[0]) for seq in sequences]
+        rows = [self._lazy_embeddings(self._ids_and_length(seq, 0)[0]) for seq in sequences]
         hidden = self._pipeline.run_batched(
             rows, prefixes=prefixes, causal=causal, positions=positions)
         if hidden is None:
@@ -779,8 +844,8 @@ class SplitChain:
         # `split_placement` 里显形，不会静默丢）。
         head, rest = split_placement(mm, length) if mm is not None else (None, None)
         hidden = self._pipeline.run_shared(
-            self._embeddings(ids, head),
-            [self._embeddings(tail, rest) for tail in rows],
+            self._lazy_embeddings(ids, head),
+            [self._lazy_embeddings(tail, rest) for tail in rows],
             prefix=length, causal=causal,
         )
         return [rms_norm(row[None, :], self._final_norm)[0] for row in hidden]

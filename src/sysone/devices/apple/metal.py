@@ -270,6 +270,10 @@ class MetalRuntime:
         lib.e8m_gpu_ms.restype = ctypes.c_double
         lib.e8m_gpu_busy_l.argtypes = [ctypes.c_int]
         lib.e8m_gpu_busy_l.restype = ctypes.c_double
+        self._done_count = getattr(lib, "e8m_done_count", None)
+        if self._done_count is not None:
+            self._done_count.argtypes = [ctypes.c_int]
+            self._done_count.restype = ctypes.c_int
 
     def _compile(self, sources: Path, *, verbose: bool, geometry: "Geometry | None" = None) -> None:
         missing = [name for name in SOURCES if not (sources / name).is_file()]
@@ -377,6 +381,11 @@ class MetalRuntime:
     def busy_ms(self, lane: int = 0) -> float:
         """该 lane 自上次读取以来的 GPU 执行时间（ms）；用来看 lane 0/lane 1 各自的忙时。"""
         return float(self.lib.e8m_gpu_busy_l(int(lane)))
+
+    def done_count(self, lane: int = 0) -> int:
+        """非阻塞查询该 lane 队首已完成的待回收命令缓冲数（不出队）。"""
+        fn = getattr(self, "_done_count", None)
+        return int(fn(int(lane))) if fn is not None else 0
 
     def gpu_ms(self) -> float:
         return float(self.lib.e8m_gpu_ms())

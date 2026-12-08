@@ -434,3 +434,20 @@ double e8m_gpu_busy_l(int lane) {
 }
 double e8m_gpu_busy_ms(void) { return e8m_gpu_busy_l(0); }
 double e8m_last_wall_ms(void) { return g_last_wall_ms; }
+
+// Non-blocking query: count leading committed command buffers on `lane` whose GPU execution
+// has already completed, without popping them (e8m_wait_upto still reaps and records busy_ms).
+int e8m_done_count(int lane) {
+    @autoreleasepool {
+        if (lane < 0 || lane >= E8_NLANE) return 0;
+        Lane *L = &g_lanes[lane];
+        NSUInteger n = L->pending.count;
+        int done = 0;
+        for (NSUInteger i = 0; i < n; i++) {
+            MTLCommandBufferStatus st = L->pending[i].status;
+            if (st < MTLCommandBufferStatusCompleted) break;
+            done++;
+        }
+        return done;
+    }
+}

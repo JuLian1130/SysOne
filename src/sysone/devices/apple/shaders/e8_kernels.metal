@@ -275,6 +275,82 @@ kernel void k_kv_prep(device half        *kv     [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------
+// k_gather_q_prep: fused gather_q + k_q_prep.  Reads raw [q|gate] directly from the ANE
+// proj_out surface (stride = src_stride, col = s0 + j) and writes RMSNorm+RoPE(q) and
+// sigmoid(gate) straight into the qg ring slot (stride = dst_stride, col = dst_s0 + j).
+// `pos0` is the sequence position of j = 0 (before e8_fold).
+// ---------------------------------------------------------------------------------------
+kernel void k_gather_q_prep(device const half  *src    [[buffer(0)]],
+                            device const float *q_norm [[buffer(1)]],
+                            device const float *cosT   [[buffer(2)]],
+                            device const float *sinT   [[buffer(3)]],
+                            device half        *qg     [[buffer(4)]],
+                            constant NormArgs  &a      [[buffer(E8_ARGS_INDEX)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            uint2 tid2 [[thread_position_in_threadgroup]]) {
+    const uint j = tgid.x, h = tgid.y, D = E8_HEAD_DIM, tid = tid2.x;
+    const uint scol = a.s0 + j;
+    const uint dstride = a.dst_stride ? a.dst_stride : a.Stile;
+    const uint dcol = a.dst_s0 + j;
+    const uint p = e8_fold(a.nka, a.segw, a.pos0 + j);
+    threadgroup float qn[E8_HEAD_DIM];
+    threadgroup float red[8];
+    device const half *sbase = src + (ulong)(h * 2u * D) * a.src_stride;
+    device half *dbase = qg + (ulong)(h * 2u * D) * dstride;
+
+    float q = float(sbase[(ulong)tid * a.src_stride + scol]);
+    float g_raw = float(sbase[(ulong)(D + tid) * a.src_stride + scol]);
+    float acc = e8_tg_sum(q * q, red, tid, D);
+    qn[tid] = q * e8_rms_scale(acc, int(D), a.eps) * q_norm[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float lo = qn[tid], hi = qn[tid + 32u];
+        e8_rot(lo, hi, cosT, sinT, p, tid);
+        qn[tid] = lo; qn[tid + 32u] = hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dbase[(ulong)tid * dstride + dcol] = half(qn[tid]);
+    dbase[(ulong)(D + tid) * dstride + dcol] = half(1.0f / (1.0f + exp(-g_raw)));
+}
+
+// ---------------------------------------------------------------------------------------
+// k_gather_k_prep: fused gather + k_kv_prep for the K half (channels 0:E8_KV_PROJ).
+// Reads raw K directly from the ANE out_in surface (stride = src_stride, col = s0 + col)
+// and writes RMSNorm+RoPE(K) into the full-window kv cache (stride = dst_stride, col = dst_s0 + col).
+// Paired with coalesced k_copy of the V half in the same command buffer.
+// ---------------------------------------------------------------------------------------
+kernel void k_gather_k_prep(device const half  *src    [[buffer(0)]],
+                            device const float *k_norm [[buffer(1)]],
+                            device const float *cosT   [[buffer(2)]],
+                            device const float *sinT   [[buffer(3)]],
+                            device half        *kv     [[buffer(4)]],
+                            constant NormArgs  &a      [[buffer(E8_ARGS_INDEX)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            uint2 tid2 [[thread_position_in_threadgroup]]) {
+    const uint col = tgid.x, j = tgid.y, D = E8_HEAD_DIM, tid = tid2.x;
+    const uint scol = a.s0 + col;
+    const uint dstride = a.dst_stride ? a.dst_stride : a.Stile;
+    const uint dcol = a.dst_s0 + col;
+    const uint p = e8_fold(a.nka, a.segw, a.pos0 + dcol);
+    threadgroup float kn[E8_HEAD_DIM];
+    threadgroup float red[8];
+    device const half *sbase = src + (ulong)(j * D) * a.src_stride;
+    device half *dbase = kv + (ulong)(j * D) * dstride;
+
+    float k = float(sbase[(ulong)tid * a.src_stride + scol]);
+    float acc = e8_tg_sum(k * k, red, tid, D);
+    kn[tid] = k * e8_rms_scale(acc, int(D), a.eps) * k_norm[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float lo = kn[tid], hi = kn[tid + 32u];
+        e8_rot(lo, hi, cosT, sinT, p, tid);
+        kn[tid] = lo; kn[tid + 32u] = hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dbase[(ulong)tid * dstride + dcol] = half(kn[tid]);
+}
+
+// ---------------------------------------------------------------------------------------
 // k_attn_ref: full-attention core, reference implementation (M3: also the causal mask -- the
 //   row's cap is a scalar here because a threadgroup handles exactly one query column).
 //   b0 qg prepped (4096, T)   b1 kv prepped (1024, T)   b2 out (2*HID, Stile)

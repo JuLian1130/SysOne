@@ -656,11 +656,11 @@ def test_masked_padding_columns_cannot_poison_a_batched_pass(chains) -> None:
     def issuing(self, chain, step):
         original(self, chain, step)
         nonlocal poisoned
-        if step.work == "prep_kv":
-            # `prep_kv` 是这一层 K/V 落地的屏障，它之后、`attn` 之前就是 kv 的内容已定型的时刻。
+        if step.work == "gather_kv" and self._gathers.get(chain.layer, 0) == len(self._chunks_list):
+            # 本层最后一片融合 `gather_kv` 刚提交、`attn` 尚未编码，正是 kv 内容已定型的屏障时刻。
             # 先排空（主机写不进任何 lane 的序），再往 V 半的 padding 列写 NaN。
             self._wait_all()
-            view = self.kv.array(np.float16, (self._geometry.kv_rows, gpu._width))
+            view = self.kv.array(np.float16, (self._geometry.kv_rows, self._cap))
             for slot in range(len(sequences)):
                 view[vstart:, slot * slotw + length:(slot + 1) * slotw] = np.nan
             poisoned += 1

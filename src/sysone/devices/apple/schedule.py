@@ -9,7 +9,7 @@
 - **A 层在前**：`blocks()` 在每个全注意力层**之前**切开，所以一个 block 里至多一个全注意力
   层、且它在第 0 位。全注意力层负责填满整个注意力窗口，后面的线性层才是填窗口的人。
 
-一个 step 是最小可发射单位，只有三种：
+一个 step 是最小可发射单位，只有两种：
 
 - `gpu`：一次 GPU dispatch，编进某条 lane，**随后立刻提交**（一个 step 一个命令缓冲）。
   旧引擎的每个 stage 也各自提交 —— 一个 CB 里塞多个互相依赖的 dispatch 需要
@@ -17,8 +17,6 @@
   读不到（`e8_mtl.m:121-123` 只在 `e8m_init` 里读），所以"一个 step 一个 CB"是硬约束。
 - `ane`：一次 ANE eval。它读的 GPU 结果必须已经**回收**（不是"已编码"）—— ANE 从 IOSurface
   读内存，CB 没结算就没有可见性。
-- `prep`：全序列的 q/k 归一 + 部分 RoPE，也是 GPU dispatch，但它是一道**序列级屏障**：
-  必须等本层**所有链的所有 gather 都编码完**才能编码，且任何 `attn` 都排在它后面。
 
 不变式（`Chain` 的游标 + 驱动的"一次一个 eval 在飞"共同守住）：
 
@@ -129,20 +127,22 @@ def gdn_steps(n: int, par: int = 0, *, nch: int = NCH) -> tuple[Step, ...]:
 
 
 def attention_steps(
-    n: int, par: int = 0, *, dead: int = 0, nch: int = NCH
+    n: int,
+    par: int = 0,
+    *,
+    dead: int = 0,
+    only_tile: int | None = None,
+    nch: int = NCH,
 ) -> tuple[Step, ...]:
-    """一个全注意力层的瓦片链，分两相；投影也拆成两段（票据 06）。
+    """一个全注意力层的瓦片链，分两相；投影拆成两段（票据 06），gather 与 prep 融合。
 
-    **第一相**（每个瓦片）：`norm → proj_kv → gather_kv`。它只产 K/V，`gather_kv` 把
-    `proj_kv` 的输出搬进整窗的 `kv` 缓存。
+    **第一相**（每个瓦片）：`norm → proj_kv → gather_kv`。它只产 K/V，`gather_kv` 直读
+    `proj_kv` 的输出面，在同一命令缓冲内完成 V 半区搬运与 K 半区 RMSNorm + 部分 RoPE，直接落入
+    整窗 `kv` 缓存。驱动要求本层两条奇偶链的所有 `gather_kv` 都编码完之后，才允许编码任何 `attn`。
 
-    **屏障**：`prep_kv`（全序列的 k 归一 + RoPE）只能在本层所有 `gather_kv` 之后编码，
-    且所有 `attn` 都排在它之后。它写在 `par == 0` 的链上；驱动必须把另外那条链的 `attn`
-    卡在这道屏障后面，否则它会读到没 prep 过的 `kv`。
-
-    **第二相**（每个瓦片）：`norm → proj_q → gather_q → prep_q → attn → out → norm2 →
-    ffn → tail`。q 只活一个瓦片：`gather_q` 把它写进 `qg` 的**环槽位**，`prep_q` 就地归一 +
-    RoPE（rope 位置由 `NormArgs.pos0` 给），`attn` 紧接着读同一槽位。槽位按奇偶循环
+    **第二相**（每个瓦片）：`norm → proj_q → gather_q → attn → out → norm2 → ffn → tail`。
+    q 只活一个瓦片：`gather_q` 直读 `proj_out` 完成 RMSNorm + 部分 RoPE + gate sigmoid 后写进
+    `qg` 的**环槽位**（rope 位置由 `NormArgs.pos0` 给），`attn` 紧接着读同一槽位。槽位按奇偶循环
     （`ring_slot`），所以它每 `nch` 个瓦片才被同一条链重写一次 —— 那时上一次的 `attn` 早已
     执行完（lane 0 编码序即执行序）。这就是 `qg` 不必整窗存活的全部理由。
 
@@ -156,10 +156,9 @@ def attention_steps(
 
     所以保持交错：`attn` 一片接一片地排、body 紧跟其后，`out` 只等自己那一片。
 
-    `dead`（S3）：前 `dead` 个瓦片整段落在请求的公共前缀里，而**模型最后一层**在这些瓦片上
-    只欠 K/V —— 它的注意力输出与 MLP 输出没有读者（读出在 query 行上，K/V 出自第一相，
-    不依赖注意力输出）。所以这些瓦片保留第一相、丢掉第二相（`proj_q` 起的全部）。`tail`
-    随之没写，那些列的 `h` 也没人读 —— 这就是它安全的原因。
+    `dead`（S3）与 `only_tile`：前 `dead` 个瓦片（或 `only_tile` 之外的瓦片）在**模型最后一层**
+    只欠 K/V —— 它的注意力输出与 MLP 输出没有读者（读出在目标行上，K/V 出自第一相，不依赖注意力
+    输出）。所以这些瓦片保留第一相、丢掉第二相（`proj_q` 起的全部）。
     """
     tiles = [s for s in range(n) if s % nch == par]
     out: list[Step] = []
@@ -169,16 +168,13 @@ def attention_steps(
             _ane("proj_kv", s),
             _gpu("gather_kv", s, LANE_LONG),
         ]
-    if tiles and par == 0:
-        out.append(_gpu("prep_kv", -1, LANE_LONG))
     for s in tiles:
-        if s < dead:                        # 整段落在前缀里，只欠 K/V（S3）
+        if (only_tile is not None and s != only_tile) or s < dead:
             continue
         out += [
             _gpu("norm", s, LANE_SMALL),
             _ane("proj_q", s),
             _gpu("gather_q", s, LANE_LONG),
-            _gpu("prep_q", s, LANE_LONG),
             _gpu("attn", s, LANE_LONG),
             _ane("out", s),
             _gpu("norm2", s, LANE_SMALL),
@@ -208,18 +204,25 @@ def ring_slot(tile: int, bucket: int) -> int:
 
 
 def dead_tiles(
-    chunks: Sequence[tuple[int, int]], prefix: int, *, last_row_only: bool
+    chunks: Sequence[tuple[int, int]],
+    prefix: int,
+    *,
+    last_row_only: bool,
+    no_readers: bool = False,
 ) -> int:
     """最后一层里没有读者的瓦片数（S3）。
 
-    `last_row_only` 表示读出只要第 `length-1` 行：除末瓦片外，第二相的注意力与 MLP 输出
-    都没有读者；这些瓦片仍保留第一相，因为末瓦片的注意力要读它们的 K/V。
+    `no_readers` 表示本相在最后一层没有任何读出读者（`run_shared` 的前缀相：前缀行只给尾巴相
+    留 K/V，第二相全部可省）。`last_row_only` 表示读出只要第 `length-1` 行：除末瓦片外，第二相的
+    注意力与 MLP 输出都没有读者；这些瓦片仍保留第一相，因为末瓦片的注意力要读它们的 K/V。
 
     否则只在 `prefix > 0` 时丢整段落在公共前缀里的瓦片；末瓦片永远不丢 ——
     `prefix == length` 时读出那一行自己就在前缀里，它就是读者。
     """
     if not chunks:
         return 0
+    if no_readers:
+        return len(chunks)
     if last_row_only:
         return len(chunks) - 1
     if prefix <= 0:

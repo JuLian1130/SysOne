@@ -25,6 +25,8 @@ __all__ = [
     "LANE_SMALL",
     "attention",
     "copy_columns",
+    "gather_k_prep",
+    "gather_q_prep",
     "gdn",
     "kv_prep",
     "norm_residual",
@@ -414,6 +416,92 @@ def kv_prep(
             segw=segw,
             dst_stride=0,
             dst_s0=0,
+            pos0=pos0,
+        ),
+        grid=grid,
+        tg=tg,
+        lane=lane,
+    )
+
+
+def gather_q_prep(
+    runtime: MetalRuntime,
+    src: MetalBuffer,
+    q_norm: MetalBuffer,
+    cos: MetalBuffer,
+    sin: MetalBuffer,
+    dst: MetalBuffer,
+    *,
+    stile: int,
+    src_stride: int,
+    dst_stride: int,
+    eps: float,
+    s0: int = 0,
+    dst_s0: int = 0,
+    pos0: int = 0,
+    nka: int = 0,
+    segw: int = 0,
+    geometry: Geometry | None = None,
+    lane: int = LANE_LONG,
+) -> None:
+    """`k_gather_q_prep`：从 `proj_out` 直读原始 q|gate，做 RMSNorm+RoPE+sigmoid 后写进 `qg` 环槽。"""
+    geom = GEOMETRY if geometry is None else geometry
+    grid, tg = _prep_grid(stile, geom.q_heads, geom.head_dim)
+    runtime.dispatch(
+        "k_gather_q_prep",
+        [src, q_norm, cos, sin, dst],
+        args=nrm_args(
+            stile=stile,
+            s0=s0,
+            src_stride=src_stride,
+            eps=eps,
+            nka=nka,
+            segw=segw,
+            dst_stride=dst_stride,
+            dst_s0=dst_s0,
+            pos0=pos0,
+        ),
+        grid=grid,
+        tg=tg,
+        lane=lane,
+    )
+
+
+def gather_k_prep(
+    runtime: MetalRuntime,
+    src: MetalBuffer,
+    k_norm: MetalBuffer,
+    cos: MetalBuffer,
+    sin: MetalBuffer,
+    dst: MetalBuffer,
+    *,
+    stile: int,
+    src_stride: int,
+    dst_stride: int,
+    eps: float,
+    s0: int = 0,
+    dst_s0: int = 0,
+    pos0: int = 0,
+    nka: int = 0,
+    segw: int = 0,
+    geometry: Geometry | None = None,
+    lane: int = LANE_LONG,
+) -> None:
+    """`k_gather_k_prep`：从 `out_in` 直读原始 K，做 RMSNorm+RoPE 后写进 `kv` 整窗缓存前 `kv_proj` 行。"""
+    geom = GEOMETRY if geometry is None else geometry
+    grid, tg = _prep_grid(stile, geom.kv_heads, geom.head_dim)
+    runtime.dispatch(
+        "k_gather_k_prep",
+        [src, k_norm, cos, sin, dst],
+        args=nrm_args(
+            stile=stile,
+            s0=s0,
+            src_stride=src_stride,
+            eps=eps,
+            nka=nka,
+            segw=segw,
+            dst_stride=dst_stride,
+            dst_s0=dst_s0,
             pos0=pos0,
         ),
         grid=grid,
